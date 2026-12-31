@@ -15,9 +15,10 @@
 
 | 功能 | MVP 状态 | 能力边界（不夸大） |
 |---|---|---|
-| 聊天恢复 | ✅ `chat` | 通用表扫描：自动发现表、导出全部现存行（CSV+HTML）；已删除内容只做原始字节文本扫描，输出「疑似已删除文本」清单，**不是记录级还原**，无字段对应与时间顺序；`secure_delete=ON` 或 VACUUM 后残留通常已清零 |
+| 聊天恢复 | ✅ `chat` | 通用表扫描导出全部现存行（CSV+HTML）；**记录级已删除恢复**：解析未分配空间/freeblock（表结构重构）/freelist 空闲页/WAL 旧页中的残留记录，带字段导出并标注来源与置信度，freeblock 重构的 rowid 通常丢失；恢复不到的残留再用原始字节文本扫描兜底；`secure_delete=ON` 或 VACUUM 后残留通常已清零 |
+| 电脑微信明文库 | ✅ `wechat` | 解密后的 contact/message 库专用解析：联系人/聊天记录导出，现存与已删除恢复行合并标注；结构不匹配回退通用导出；zstd 压缩消息需环境自带解压能力 |
 | 扣扣恢复 | ✅ 同 `chat` | 同上，适用于未加密的 QQ 本地库 |
-| 好友找回 | ⚠️ 部分 | 现存好友表可随 `chat` 通用导出；已删除好友只能从疑似已删除文本里人工辨认 |
+| 好友找回 | ⚠️ 部分 | 现存好友随 `chat`/`wechat` 导出；已删除好友可从记录级恢复结果（带字段）或疑似已删除文本里辨认，残留被覆盖则找不回 |
 | 通讯录 | ✅ `contacts` | 识别常见 contacts 表结构导出 vCard；结构不匹配时回退通用 CSV 导出，不丢数据 |
 | 通话记录 | ✅ `calllog` | 识别常见 calllog 表结构导出 CSV；不匹配时通用导出 |
 | 照片恢复 | ✅ `carve` | JPEG/PNG 文件头 carving；碎片化、被覆盖、加密文件恢复不了 |
@@ -34,6 +35,7 @@
 ```bash
 # 直接运行（免安装）
 PYTHONPATH=src python3 -m data_recovery chat /path/to/decrypted.db -o output/chat
+PYTHONPATH=src python3 -m data_recovery wechat /path/to/contact.db -o output/wechat
 PYTHONPATH=src python3 -m data_recovery contacts /path/to/contacts.db -o output/contacts
 PYTHONPATH=src python3 -m data_recovery calllog /path/to/calllog.db -o output/calllog
 PYTHONPATH=src python3 -m data_recovery carve /path/to/backup-or-image -o output/carved
@@ -45,7 +47,8 @@ data-recovery chat /path/to/decrypted.db
 
 每个命令输出 JSON 报告（表名/行数、恢复数量、输出文件清单）。
 
-- `chat` 输出：每张表一个 CSV、`index.html` 汇总、`suspected_deleted_texts.txt` 疑似已删除文本
+- `chat` 输出：每张表一个 CSV、`recovered_records_<表名>.csv` 已删除记录恢复、`index.html` 汇总、`suspected_deleted_texts.txt` 疑似已删除文本（兜底）
+- `wechat` 输出：`wechat_contacts.csv` / `wechat_messages.csv`（现存与已删除恢复行合并，`_status` 区分）
 - `contacts` 输出：`contacts.vcf`（或通用 CSV）
 - `calllog` 输出：`calllog.csv`（或通用 CSV）
 - `carve` 输出：`recovered_0001.jpg` 等恢复文件 + 报告（来源、偏移、大小）
@@ -56,18 +59,21 @@ data-recovery chat /path/to/decrypted.db
 python3 -m unittest discover -s tests -v
 ```
 
-测试构造了含已删除行的 SQLite 库与含嵌入 JPEG/PNG/MP4/ZIP/PDF 的二进制文件，
-验证已删除文本可扫出、现存文本不误报、carving 结果正确。
+测试构造了含已删除行的 SQLite 库（未分配空间/freeblock 重构/freelist/WAL
+四种残留形态）、仿真电脑微信 contact/message 明文库与含嵌入
+JPEG/PNG/MP4/ZIP/PDF 的二进制文件，验证记录级恢复带字段且标注来源与
+置信度、现存行不误报、secure_delete 后恢复为空、carving 结果正确。
 
 ## 路线图
 
-### v0.2：SQLite 记录级已删除恢复
+### v0.2：SQLite 记录级已删除恢复 ✅ 已完成
 
-- 解析 WAL 文件与空闲页/freelist、未分配空间中的完整记录（cell 解析）
-- 把当前「疑似已删除文本片段清单」升级为带字段对应的已删除记录还原，
-  每条标注 recovered 来源（WAL / 空闲页 / 未分配空间）与置信度
-- 参考取证工具的 SQLite carving 思路，只处理未加密数据库，
-  不涉及任何加密库解密
+- [x] 解析 WAL 文件与空闲页/freelist、未分配空间中的完整记录（cell 解析）
+- [x] freeblock 中记录头被覆盖的记录按表结构重构（rowid 通常丢失）
+- [x] 带字段对应的已删除记录还原，每条标注来源
+  （未分配空间 / freeblock / freelist / WAL）与置信度（高/中/低）
+- [x] 电脑微信明文库（contact/message）专用解析，含已删除联系人/消息
+- 只处理未加密数据库，不涉及任何加密库解密
 
 ### v0.3：厂商备份包适配与 QQ 专用解析
 
