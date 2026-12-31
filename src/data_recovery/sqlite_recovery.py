@@ -1,12 +1,15 @@
-"""SQLite 数据库解析与已删除文本扫描。
+"""SQLite 数据库解析、记录级已删除恢复与已删除文本扫描。
 
 能力边界（不夸大）：
 - 能打开未加密的 SQLite 数据库，自动发现表并导出全部现存行。
-- 已删除行恢复采用「原始字节字符串扫描」：提取库文件中残留的可打印
-  文本（UTF-8 / ASCII / UTF-16LE），扣除仍存在于现存行中的文本后，
-  其余标注为「疑似已删除文本」。这不是完整的记录级恢复：无法保证
-  还原字段对应关系、时间顺序与完整性，secure_delete=ON 或 VACUUM
-  之后残留文本通常已被清零，扫不到。
+- 已删除记录恢复（record_recovery 模块）：解析未分配空间、
+  freeblock、freelist 空闲页与 WAL 旧页中残留的完整记录 cell，
+  导出带字段的记录并标注来源与置信度；freeblock 中记录头被
+  覆盖的靠表结构重构，rowid 通常丢失。
+- 记录级恢复不到的残留再用「原始字节字符串扫描」兜底：提取
+  库文件中残留的可打印文本，扣除现存行文本后标注为
+  「疑似已删除文本」，无字段对应与时间顺序。
+- secure_delete=ON 或 VACUUM 之后残留通常已被清零，扫不到。
 - 加密数据库（如微信 EnMicroMsg.db 的 SQLCipher 加密）无法直接打开，
   需要用户先用合法方式解密，本工具不做破解。
 """
@@ -111,9 +114,11 @@ def scan_deleted_text(db_path: str | Path, min_len: int = 4) -> list[str]:
 
 
 def export_chat(db_path: str | Path, out_dir: str | Path) -> dict:
-    """通用表扫描导出：每张表一个 CSV + 汇总 HTML + 疑似已删除文本清单。
+    """通用表扫描导出：每张表一个 CSV + 汇总 HTML + 已删除记录恢复
+    + 疑似已删除文本清单（兜底）。
 
-    返回报告 dict：表名->行数、疑似已删除文本条数、输出文件列表。
+    返回报告 dict：表名->行数、恢复记录条数、疑似已删除文本条数、
+    输出文件列表。
     """
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -140,6 +145,63 @@ def export_chat(db_path: str | Path, out_dir: str | Path) -> dict:
             html_parts.append("</table>")
     finally:
         conn.close()
+
+    # 记录级已删除恢复（延迟导入，避免与 record_recovery 循环依赖）
+    from .record_recovery import recover_deleted_records
+
+    recovered = recover_deleted_records(db_path)
+    report["recovered_records"] = len(recovered)
+    by_source: dict[str, int] = {}
+    for rec in recovered:
+        by_source[rec["source"]] = by_source.get(rec["source"], 0) + 1
+    report["recovered_by_source"] = by_source
+    meta_cols = ["_rowid", "_source", "_confidence", "_page", "_offset", "_note"]
+    grouped: dict[str, list[dict]] = {}
+    for rec in recovered:
+        grouped.setdefault(rec["table"] or "unknown", []).append(rec)
+    for table, recs in sorted(grouped.items()):
+        if table == "unknown":
+            width = max(len(r["values"]) for r in recs)
+            field_cols = [f"col_{i + 1}" for i in range(width)]
+        else:
+            field_cols = list(recs[0]["fields"].keys()) if recs[0]["fields"] else []
+        csv_path = out / f"recovered_records_{table}.csv"
+        with csv_path.open("w", newline="", encoding="utf-8-sig") as f:
+            w = csv.DictWriter(f, fieldnames=meta_cols + field_cols)
+            w.writeheader()
+            for rec in recs:
+                row = {
+                    "_rowid": "" if rec["rowid"] is None else rec["rowid"],
+                    "_source": "/".join(rec["sources"]),
+                    "_confidence": rec["confidence"],
+                    "_page": rec["page"], "_offset": rec["offset"],
+                    "_note": rec["note"],
+                }
+                if rec["fields"]:
+                    row.update({c: _cell(rec["fields"].get(c)) for c in field_cols})
+                else:
+                    row.update({f"col_{i + 1}": _cell(v)
+                                for i, v in enumerate(rec["values"])})
+                w.writerow(row)
+        report["files"].append(str(csv_path))
+    html_parts.append(f"<h2>已删除记录恢复（{len(recovered)} 条）</h2>")
+    if recovered:
+        html_parts.append("<table border='1'><tr><th>表</th><th>rowid</th>"
+                          "<th>来源</th><th>置信度</th><th>字段</th><th>备注</th></tr>")
+        for rec in recovered:
+            fields_text = "; ".join(
+                f"{k}={_cell(v)}" for k, v in (rec["fields"] or {}).items()
+            ) or "; ".join(_cell(v) for v in rec["values"])
+            html_parts.append(
+                "<tr>" + "".join(
+                    f"<td>{html.escape(str(x))}</td>"
+                    for x in (rec["table"] or "未知表",
+                              "" if rec["rowid"] is None else rec["rowid"],
+                              "/".join(rec["sources"]), rec["confidence"],
+                              fields_text, rec["note"])
+                ) + "</tr>"
+            )
+        html_parts.append("</table>")
 
     deleted = scan_deleted_text(db_path)
     report["suspected_deleted_texts"] = len(deleted)
