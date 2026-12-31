@@ -54,6 +54,32 @@ data-recovery chat /path/to/decrypted.db
 
 每个命令输出 JSON 报告（表名/行数、恢复数量、输出文件清单）。
 
+## 图形界面（v0.4）
+
+Tkinter 图形界面，零第三方运行时依赖，6 个功能页对应 6 个子命令
+（聊天恢复 / 电脑微信 / 安卓微信备份 / 通讯录 / 通话记录 / 文件找回），
+点击选择文件、填写参数、一键运行，底部实时显示日志与命令预览。
+界面文案与 CLI 一致：仅限本人设备合法备份自救，本地离线运行，
+不保证恢复成功率。
+
+```bash
+# 源码运行（免安装）
+PYTHONPATH=src python3 -m data_recovery.gui
+
+# 或安装后使用
+pip install .
+data-recovery-gui
+
+# 无界面自检（校验 6 个功能页与子命令集合）
+PYTHONPATH=src python3 -m data_recovery.gui --selftest
+```
+
+Windows exe：从 GitHub Release 下载 `data-recovery-gui.exe` 双击运行，
+无需安装 Python；同一个 exe 也可作 CLI 使用：
+`data-recovery-gui.exe --cli contacts <db> -o <outdir>`。
+自行打包：在 Windows 仓库根目录运行 `build_exe.bat`
+（PyInstaller 仅构建期需要，产物零第三方运行时依赖）。
+
 - `chat` 输出：每张表一个 CSV、`recovered_records_<表名>.csv` 已删除记录恢复、`index.html` 汇总、`suspected_deleted_texts.txt` 疑似已删除文本（兜底）
 - `wechat-android` 输出：`deleted_friends.csv` / `deleted_friends.md`（已删好友清单），可选 `moments.md`（朋友圈关键词命中）；临时提取与解密库在输出目录 `work/`（带安全标记），加 `--cleanup-work` 导出后自动删除
 - `wechat` 输出：`wechat_contacts.csv` / `wechat_messages.csv`（现存与已删除恢复行合并，`_status` 区分）
@@ -102,10 +128,15 @@ JPEG/PNG/MP4/ZIP/PDF 的二进制文件，验证记录级恢复带字段且标�
   回放已在合成库通过完整性校验，尚待多 GB 真机热备端到端复验
 - 零依赖纯 Python AES 后端处理 GB 级库很慢，大库请装 `.[fast]` 加速后端
 
-### v0.4：图形界面与打包发布
+### v0.4：图形界面与打包发布 ✅ 已完成
 
-- 图形界面：拖拽导入、一键导出
-- 打包 Windows exe 并通过 GitHub Release 发布
+- [x] Tkinter 图形界面（零第三方运行时依赖）：聊天恢复 / 电脑微信 /
+  安卓微信备份 / 通讯录 / 通话记录 / 文件找回 6 个功能页，
+  点击选择文件、参数表单、运行日志、命令预览；以子进程调用现有 CLI，
+  不复制核心逻辑、不改 CLI 行为
+- [x] Windows exe 打包脚本（`build_exe.bat`，PyInstaller 仅构建期需要），
+  exe 通过 GitHub Release 发布；同一个 exe 兼作 CLI（`--cli <子命令>`）
+  与无界面自检（`--selftest`）
 
 ### 长期
 
