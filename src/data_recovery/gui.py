@@ -1,6 +1,6 @@
 """data-recovery 图形界面（Tkinter，零第三方运行时依赖）。
 
-设计约束：
+设计约束（对应任务卡红线）：
 - 只用 Python 标准库（tkinter / subprocess / threading / queue / json / os / sys）。
 - 不复制核心逻辑：所有恢复动作都以子进程方式调用现有 CLI
   （``python -m data_recovery <子命令> ...``），本文件只负责收集参数与展示输出。
@@ -22,14 +22,24 @@ import sys
 import threading
 import time
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
-import tkinter as tk
+
+try:
+    import tkinter as tk
+    from tkinter import filedialog, messagebox, ttk
+except ImportError:  # 允许无 Tk 环境下运行 --selftest / --cli / --help
+    tk = None  # type: ignore[assignment]
+    filedialog = messagebox = ttk = None  # type: ignore[assignment]
+
+# ---------------------------------------------------------------------------
+# 常量
+# ---------------------------------------------------------------------------
 
 APP_TITLE = "data-recovery 图形界面"
-APP_VERSION = "0.4.0"
+APP_VERSION = "0.4.1"
 
 COMPLIANCE_BANNER = "仅限本人设备合法备份自救，本地离线运行"
 
+# 恢复能力边界提示（不承诺 100%）
 LIMITS_NOTE = (
     "能力边界：已删除内容能否恢复取决于残留是否被覆盖；"
     "secure_delete=ON、VACUUM、碎片化或加密文件通常无法恢复。"
@@ -41,6 +51,7 @@ ANDROID_ACCEL_HINT = (
     "OpenSSL AES-NI 硬件加速）。不装也能跑，但纯 Python 后端很慢。"
 )
 
+# 六个功能页定义。fields 里的 key 就是 CLI 参数名。
 PAGES: list[dict] = [
     {
         "id": "chat",
@@ -123,6 +134,7 @@ PAGES: list[dict] = [
         "id": "carve",
         "title": "文件找回",
         "cli": "carve",
+        "default_out": "output/carved",
         "summary": "照片/视频/文件找回：按文件头签名 carving（JPEG/PNG/MP4/PDF/ZIP）。碎片化、被覆盖、加密文件恢复不了。",
         "inputs": [
             {"key": "src", "label": "扫描源（文件或目录）", "type": "file_or_dir",
@@ -132,6 +144,10 @@ PAGES: list[dict] = [
     },
 ]
 
+
+# ---------------------------------------------------------------------------
+# 子进程调用层
+# ---------------------------------------------------------------------------
 
 def resolve_cli_command() -> tuple[list[str], dict[str, str]]:
     """返回 (命令前缀, 额外环境变量)。
@@ -148,9 +164,57 @@ def resolve_cli_command() -> tuple[list[str], dict[str, str]]:
     src_dir = Path(__file__).resolve().parents[1]
     if (src_dir / "data_recovery" / "__init__.py").exists():
         existing = os.environ.get("PYTHONPATH", "")
-        parts = [str(src_dir)] + ([existing] if existing else [])
-        env_extra["PYTHONPATH"] = os.pathsep.join(parts)
+        existing_parts = [p for p in existing.split(os.pathsep) if p]
+        src_str = str(src_dir)
+        norm_src = os.path.normcase(os.path.normpath(src_str))
+        deduped = [p for p in existing_parts if os.path.normcase(os.path.normpath(p)) != norm_src]
+        env_extra["PYTHONPATH"] = os.pathsep.join([src_str] + deduped)
     return [sys.executable, "-m", "data_recovery"], env_extra
+
+
+def default_out_dir(page: dict) -> str:
+    """返回页面对应的 CLI 默认输出目录。"""
+    return str(page.get("default_out") or f"output/{page['cli']}")
+
+
+def assemble_cli_argv(page: dict, values: dict[str, object]) -> list[str]:
+    """根据页面定义与参数值拼装 CLI 参数列表（纯 Python，无 Tk 依赖）。"""
+    options_argv: list[str] = []
+    positionals: list[str] = []
+
+    for spec in page["inputs"]:
+        key = spec["key"]
+        value = str(values.get(key, "") or "").strip()
+        if not value:
+            raise ValueError(f"请先选择：{key}")
+        positionals.append(value)
+
+    out_val = str(values.get("--out", "") or "").strip()
+    if out_val:
+        options_argv.extend(["--out", out_val])
+
+    for spec in page["options"]:
+        key = spec["key"]
+        if spec["type"] == "flag":
+            if bool(values.get(key, False)):
+                options_argv.append(key)
+            continue
+        value = str(values.get(key, "") or "").strip()
+        if not value:
+            continue
+        if spec["type"] == "int":
+            try:
+                num = int(value)
+            except ValueError:
+                raise ValueError(f"{key} 需要整数，当前为：{value}")
+            if num <= 0:
+                raise ValueError(f"{key} 需要正整数，当前为：{value}")
+        options_argv.extend([key, value])
+
+    # 若位置参数以 '-' 开头，使用 '--' 隔离防止被 argparse 误判为选项
+    if any(p.startswith("-") for p in positionals):
+        return [page["cli"]] + options_argv + ["--"] + positionals
+    return [page["cli"]] + positionals + options_argv
 
 
 class CliRunner:
@@ -188,7 +252,7 @@ class CliRunner:
                 creationflags=creationflags,
                 cwd=os.getcwd(),
             )
-        except Exception as exc:
+        except Exception as exc:  # 启动失败也要让界面看到
             self.queue.put(("line", f"[启动失败] {exc}"))
             self.queue.put(("done", 127))
             self.running = False
@@ -219,6 +283,10 @@ class CliRunner:
                 pass
 
 
+# ---------------------------------------------------------------------------
+# 界面
+# ---------------------------------------------------------------------------
+
 class DataRecoveryApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
@@ -236,6 +304,7 @@ class DataRecoveryApp:
         self._select_page(PAGES[0]["id"])
         root.protocol("WM_DELETE_WINDOW", self._on_close)
 
+    # ---- 样式 ----
     def _init_style(self) -> None:
         style = ttk.Style(self.root)
         for theme in ("vista", "clam", "default"):
@@ -251,11 +320,14 @@ class DataRecoveryApp:
         style.configure("Run.TButton", padding=(18, 6))
         style.configure("PageTitle.TLabel", font=("Microsoft YaHei UI", 13, "bold"))
 
+    # ---- 布局 ----
     def _build_layout(self) -> None:
         root = self.root
         root.columnconfigure(0, weight=1)
+        # 行 0 横幅 / 1 分隔 / 2 主区(可伸展) / 3 分隔 / 4 日志(固定) / 5 按钮条
         root.rowconfigure(2, weight=1)
 
+        # 顶部合规横幅
         banner = ttk.Frame(root, padding=(12, 8))
         banner.grid(row=0, column=0, sticky="ew")
         ttk.Label(banner, text=COMPLIANCE_BANNER, style="Banner.TLabel").pack(side=tk.LEFT)
@@ -268,6 +340,7 @@ class DataRecoveryApp:
         main.columnconfigure(1, weight=1)
         main.rowconfigure(0, weight=1)
 
+        # 左侧功能列表
         nav = ttk.Frame(main)
         nav.grid(row=0, column=0, sticky="nsw", padx=(0, 10))
         ttk.Label(nav, text="功能", style="PageTitle.TLabel").pack(anchor="w", pady=(0, 6))
@@ -286,6 +359,7 @@ class DataRecoveryApp:
         ttk.Label(nav, text=LIMITS_NOTE, style="Hint.TLabel", wraplength=190,
                   justify=tk.LEFT).pack(anchor="w")
 
+        # 右侧参数区：Canvas + 内部 frame，内容超高时可滚动，不会挤掉底部日志区
         right = ttk.Frame(main)
         right.grid(row=0, column=1, sticky="nsew")
         right.rowconfigure(0, weight=1)
@@ -303,11 +377,12 @@ class DataRecoveryApp:
             (0, 0), window=self.page_container, anchor="nw")
         self.page_container.bind("<Configure>", self._on_page_configure)
         self.page_canvas.bind("<Configure>", self._on_canvas_configure)
-        self.page_canvas.bind("<MouseWheel>", self._on_mousewheel)
+        self.root.bind_all("<MouseWheel>", self._on_mousewheel)
 
         for page in PAGES:
             self.pages[page["id"]] = self._build_page(page)
 
+        # 底部日志区
         ttk.Separator(root, orient=tk.HORIZONTAL).grid(row=3, column=0, sticky="ew")
         bottom = ttk.Frame(root, padding=(10, 6))
         bottom.grid(row=4, column=0, sticky="ew")
@@ -336,6 +411,7 @@ class DataRecoveryApp:
         logframe.rowconfigure(0, weight=1)
         self.log.configure(state=tk.DISABLED)
 
+        # 运行 / 停止按钮条
         action = ttk.Frame(root, padding=(10, 6))
         action.grid(row=5, column=0, sticky="ew")
         self.run_btn = ttk.Button(action, text="开始运行", style="Run.TButton", command=self._on_run)
@@ -346,6 +422,7 @@ class DataRecoveryApp:
         self.cmd_var = tk.StringVar(value="")
         ttk.Label(action, textvariable=self.cmd_var, style="Hint.TLabel").pack(side=tk.LEFT, padx=14)
 
+    # ---- 参数区滚动 ----
     def _on_page_configure(self, _event=None) -> None:
         self.page_canvas.configure(scrollregion=self.page_canvas.bbox("all"))
 
@@ -353,7 +430,26 @@ class DataRecoveryApp:
         self.page_canvas.itemconfigure(self._page_window, width=event.width)
 
     def _on_mousewheel(self, event) -> None:
-        self.page_canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+        # 仅在鼠标位于右侧参数区（且不在日志文本框内）且内容可滚动时响应滚轮
+        widget = getattr(event, "widget", None)
+        if widget is None or widget == self.log:
+            return
+        w = widget
+        in_page = False
+        while w is not None:
+            if w == self.page_canvas:
+                in_page = True
+                break
+            w = getattr(w, "master", None)
+        if not in_page:
+            return
+        if self.page_canvas.yview() == (0.0, 1.0):
+            return
+        delta = getattr(event, "delta", 0)
+        if delta == 0:
+            return
+        step = (-1 if delta > 0 else 1) if abs(delta) < 120 else int(-delta / 120)
+        self.page_canvas.yview_scroll(step, "units")
 
     def _build_page(self, page: dict) -> dict:
         frame = ttk.Frame(self.page_container, padding=(4, 2))
@@ -383,6 +479,7 @@ class DataRecoveryApp:
                           justify=tk.LEFT).grid(row=r + 1, column=1, columnspan=2,
                                                 sticky="w", pady=(0, 4))
 
+        # 输入文件
         ttk.Separator(frame, orient=tk.HORIZONTAL).grid(
             row=row, column=0, columnspan=3, sticky="ew", pady=(0, 6))
         row += 1
@@ -393,6 +490,7 @@ class DataRecoveryApp:
         for spec in page["inputs"]:
             add_row(spec["label"], spec.get("hint", ""), row)
             var = tk.StringVar()
+            var.trace_add("write", lambda *_: self._refresh_cmd_preview())
             entry = ttk.Entry(frame, textvariable=var)
             entry.grid(row=row, column=1, sticky="ew", pady=4)
             if spec["type"] == "file":
@@ -405,20 +503,23 @@ class DataRecoveryApp:
             widgets[spec["key"]] = {"type": "text", "var": var, "positional": True}
             row += 2
 
+        # 输出目录（所有页共有）
         ttk.Separator(frame, orient=tk.HORIZONTAL).grid(
             row=row, column=0, columnspan=3, sticky="ew", pady=(6, 6))
         row += 1
         ttk.Label(frame, text="输出目录", style="PageTitle.TLabel").grid(
             row=row, column=0, columnspan=3, sticky="w")
         row += 1
-        add_row("输出目录", "留空则使用 CLI 默认值 output/<子命令>", row)
+        add_row("输出目录", f"留空则使用 CLI 默认值 {default_out_dir(page)}", row)
         out_var = tk.StringVar()
+        out_var.trace_add("write", lambda *_: self._refresh_cmd_preview())
         ttk.Entry(frame, textvariable=out_var).grid(row=row, column=1, sticky="ew", pady=4)
         ttk.Button(frame, text="选择目录…",
                    command=lambda v=out_var: self._pick_dir(v)).grid(row=row, column=2, padx=(6, 0), pady=4)
         widgets["--out"] = {"type": "text", "var": out_var, "positional": False}
         row += 2
 
+        # 特有选项
         if page["options"]:
             ttk.Separator(frame, orient=tk.HORIZONTAL).grid(
                 row=row, column=0, columnspan=3, sticky="ew", pady=(6, 6))
@@ -431,6 +532,7 @@ class DataRecoveryApp:
                 key = spec["key"]
                 if spec["type"] == "flag":
                     var = tk.BooleanVar(value=False)
+                    var.trace_add("write", lambda *_: self._refresh_cmd_preview())
                     ttk.Checkbutton(frame, text=spec["label"], variable=var).grid(
                         row=row, column=0, columnspan=3, sticky="w", pady=3)
                     widgets[key] = {"type": "flag", "var": var}
@@ -440,12 +542,14 @@ class DataRecoveryApp:
                 add_row(spec["label"], spec.get("hint", ""), row)
                 if spec["type"] == "choice":
                     var = tk.StringVar(value=spec["choices"][0])
+                    var.trace_add("write", lambda *_: self._refresh_cmd_preview())
                     combo = ttk.Combobox(frame, textvariable=var, values=spec["choices"],
                                          state="readonly", width=24)
                     combo.grid(row=row, column=1, sticky="w", pady=4)
                     widgets[key] = {"type": "text", "var": var}
                 elif spec["type"] == "file":
                     var = tk.StringVar()
+                    var.trace_add("write", lambda *_: self._refresh_cmd_preview())
                     ttk.Entry(frame, textvariable=var).grid(row=row, column=1, sticky="ew", pady=4)
                     ttk.Button(frame, text="选择文件…",
                                command=lambda v=var: self._pick_file(v)).grid(
@@ -453,12 +557,14 @@ class DataRecoveryApp:
                     widgets[key] = {"type": "text", "var": var}
                 else:
                     var = tk.StringVar()
+                    var.trace_add("write", lambda *_: self._refresh_cmd_preview())
                     ttk.Entry(frame, textvariable=var).grid(row=row, column=1, sticky="ew", pady=4)
                     widgets[key] = {"type": spec["type"], "var": var}
                 row += 2
 
         return {"frame": frame, "widgets": widgets, "page": page}
 
+    # ---- 文件选择 ----
     def _pick_file(self, var: tk.StringVar) -> None:
         path = filedialog.askopenfilename(title="选择文件")
         if path:
@@ -478,41 +584,26 @@ class DataRecoveryApp:
         if path:
             var.set(path)
 
+    # ---- 页面切换 ----
     def _select_page(self, page_id: str) -> None:
         self.current = page_id
         for pid, data in self.pages.items():
-            data["frame"].lower()
-        self.pages[page_id]["frame"].lift()
+            if pid == page_id:
+                data["frame"].grid(row=0, column=0, sticky="nsew")
+            else:
+                data["frame"].grid_remove()
         for pid, btn in self.nav_buttons.items():
             btn.state(["pressed"] if pid == page_id else ["!pressed"])
+        self.page_canvas.yview_moveto(0)
+        self.page_container.update_idletasks()
+        self._on_page_configure()
         self._refresh_cmd_preview()
 
+    # ---- 命令拼装 ----
     def _build_argv(self, page_id: str) -> list[str]:
         data = self.pages[page_id]
-        page = data["page"]
-        argv = [page["cli"]]
-        positionals: list[str] = []
-        for key, spec in data["widgets"].items():
-            if spec.get("positional"):
-                value = spec["var"].get().strip()
-                if not value:
-                    raise ValueError(f"请先选择：{key}")
-                positionals.append(value)
-                continue
-            if spec["type"] == "flag":
-                if spec["var"].get():
-                    argv.append(key)
-                continue
-            value = spec["var"].get().strip()
-            if not value:
-                continue
-            if spec["type"] == "int":
-                try:
-                    int(value)
-                except ValueError:
-                    raise ValueError(f"{key} 需要整数，当前为：{value}")
-            argv.extend([key, value])
-        return argv[:1] + positionals + argv[1:]
+        values = {key: spec["var"].get() for key, spec in data["widgets"].items()}
+        return assemble_cli_argv(data["page"], values)
 
     def _refresh_cmd_preview(self) -> None:
         if not self.current:
@@ -523,8 +614,12 @@ class DataRecoveryApp:
             self.cmd_var.set("")
             return
         prefix, _ = resolve_cli_command()
-        self.cmd_var.set("命令预览：" + " ".join(shlex.quote(a) for a in prefix + argv))
+        preview = " ".join(shlex.quote(a) for a in prefix + argv)
+        if len(preview) > 120:
+            preview = preview[:117] + "…"
+        self.cmd_var.set("命令预览：" + preview)
 
+    # ---- 日志 ----
     def _append_log(self, text: str) -> None:
         self.log.configure(state=tk.NORMAL)
         self.log.insert(tk.END, text + "\n")
@@ -536,6 +631,7 @@ class DataRecoveryApp:
         self.log.delete("1.0", tk.END)
         self.log.configure(state=tk.DISABLED)
 
+    # ---- 运行 ----
     def _on_run(self) -> None:
         if self.runner.running:
             messagebox.showinfo("正在运行", "已有任务在运行，请先等待完成或点击停止。")
@@ -556,6 +652,11 @@ class DataRecoveryApp:
         self.stop_btn.configure(state=tk.NORMAL)
         self.status_var.set("运行中…")
         self.progress.start(12)
+        while not self.runner.queue.empty():
+            try:
+                self.runner.queue.get_nowait()
+            except queue.Empty:
+                break
         self.runner.start(full, env_extra)
         self._poll()
 
@@ -572,13 +673,14 @@ class DataRecoveryApp:
                 elif kind == "line":
                     self._append_log(str(payload))
                 elif kind == "done":
-                    self._finish(int(payload))
+                    self._finish(int(payload))  # type: ignore[arg-type]
                     return
         except queue.Empty:
             pass
         self._poll_id = self.root.after(80, self._poll)
 
     def _finish(self, code: int) -> None:
+        self._poll_id = None
         elapsed = time.time() - (self.start_ts or time.time())
         self.progress.stop()
         self.run_btn.configure(state=tk.NORMAL)
@@ -593,15 +695,18 @@ class DataRecoveryApp:
     def _open_out_dir(self) -> None:
         if not self.current:
             return
-        out_var = self.pages[self.current]["widgets"]["--out"]["var"]
-        target = out_var.get().strip() or str(Path("output") / self.current)
+        page_data = self.pages[self.current]
+        out_var = page_data["widgets"]["--out"]["var"]
+        target = out_var.get().strip() or default_out_dir(page_data["page"])
         path = Path(target)
         if not path.exists():
             messagebox.showinfo("目录不存在", f"还没有生成输出目录：\n{path}")
             return
         try:
             if os.name == "nt":
-                os.startfile(str(path))
+                os.startfile(str(path))  # type: ignore[attr-defined]
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", str(path)])
             else:
                 subprocess.Popen(["xdg-open", str(path)])
         except Exception as exc:
@@ -627,9 +732,14 @@ def page_title(page_id: str) -> str:
     return page_id
 
 
+# ---------------------------------------------------------------------------
+# 入口
+# ---------------------------------------------------------------------------
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
 
+    # 打包后同一个 exe 兼作 CLI：gui.exe --cli <子命令> ...
     if argv and argv[0] == "--cli":
         from .cli import main as cli_main
         return cli_main(argv[1:])
@@ -643,6 +753,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if argv and argv[0] == "--selftest":
         return _selftest()
+
+    if tk is None:
+        print("错误：当前 Python 环境缺少 tkinter（tcl/tk），无法启动图形界面。", file=sys.stderr)
+        return 1
 
     root = tk.Tk()
     DataRecoveryApp(root)
@@ -665,6 +779,23 @@ def _selftest() -> int:
     if got != expected:
         ok = False
         print("失败：子命令集合不匹配")
+    # 校验命令拼装、默认输出目录与基础参数校验
+    for page in PAGES:
+        sample = {inp["key"]: "sample.bin" for inp in page["inputs"]}
+        assembled = assemble_cli_argv(page, sample)
+        if assembled[:2] != [page["cli"], "sample.bin"]:
+            ok = False
+            print(f"失败：{page['id']} 命令拼装异常：{assembled}")
+        try:
+            assemble_cli_argv(page, {})
+            ok = False
+            print(f"失败：{page['id']} 缺少输入未拦截")
+        except ValueError:
+            pass
+    carve_page = next((p for p in PAGES if p["id"] == "carve"), None)
+    if carve_page and default_out_dir(carve_page) != "output/carved":
+        ok = False
+        print(f"失败：carve 默认输出目录不匹配：{default_out_dir(carve_page)}")
     prefix, env_extra = resolve_cli_command()
     print("CLI 前缀：" + " ".join(prefix))
     if env_extra:
