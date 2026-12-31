@@ -4,13 +4,17 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "data-recovery"
-version = "0.2.0"
-description = "手机数据恢复工具（开源重写版）：聊天/通讯录/通话记录导出与文件找回，零第三方依赖"
+version = "0.3.0"
+description = "手机数据恢复工具（开源重写版）：聊天/通讯录/通话记录导出、文件找回与安卓微信本人备份自救，零第三方依赖"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
 authors = [{ name = "Ruoteng" }]
 dependencies = []
+
+[project.optional-dependencies]
+fast = ["cryptography>=41.0"]
+pycryptodome = ["pycryptodome>=3.19"]
 
 [project.scripts]
 data-recovery = "data_recovery.cli:main"
